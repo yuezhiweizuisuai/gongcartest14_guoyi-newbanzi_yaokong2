@@ -1,0 +1,13 @@
+*** Using Compiler 'V5.06 update 7 (build 960)', folder: 'D:\stmAPP\ARM\ARMCC\Bin'
+Build target 'DEMO_F407'
+compiling main.c...
+../Core/Src/main.c(158): warning:  #223-D: function "System_IwdgStart" declared implicitly
+    System_IwdgStart();    /* 200 ms watchdog, armed only after the boot sequence */
+../Core/Src/main.c(243): error:  #159: declaration is incompatible with previous "System_IwdgStart"  (declared at line 158)
+  static void System_IwdgStart(void)
+../Core/Src/main.c(243): warning:  #177-D: function "System_IwdgStart"  was declared but never referenced
+  static void System_IwdgStart(void)
+../Core/Src/main.c: 2 warnings, 1 error
+"DEMO_F407\DEMO_F407.axf" - 1 Error(s), 2 Warning(s).
+Target not created.
+Build Time Elapsed:  00:00:02

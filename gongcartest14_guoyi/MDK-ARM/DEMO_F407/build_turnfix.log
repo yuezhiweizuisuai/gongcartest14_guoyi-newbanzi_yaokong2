@@ -1,0 +1,13 @@
+*** Using Compiler 'V5.06 update 7 (build 960)', folder: 'D:\stmAPP\ARM\ARMCC\Bin'
+Build target 'DEMO_F407'
+compiling motor.c...
+..\Drivers\USER\motor.c(715): warning:  #9-D: nested comment is not allowed
+  	/*陀螺仪*/
+..\Drivers\USER\motor.c(759): error:  #20: identifier "encoder_average_raw" is undefined
+  			auto_distance_origin=encoder_average_raw;//把现在的编码器当起始�?
+..\Drivers\USER\motor.c(778): error:  #20: identifier "encoder_average_raw" is undefined
+  	int64_t Encoder_average=encoder_average_raw-auto_distance_origin;//从起点开始计
+..\Drivers\USER\motor.c: 1 warning, 2 errors
+"DEMO_F407\DEMO_F407.axf" - 2 Error(s), 1 Warning(s).
+Target not created.
+Build Time Elapsed:  00:00:03

@@ -1,0 +1,717 @@
+#include "motor.h"
+#include "hwt101.h"
+#include "callback.h"
+#include <math.h>
+/*电机初始化 限幅 控制电机 电机获取 电机更新速度 电机速度显示 */
+static PID speed_pid1;
+static PID speed_pid2;
+static float motor_speed_rpm[2];
+static uint8_t motor_initialized;
+static volatile int32_t motor1_encoder_count;
+static volatile int32_t motor2_encoder_count;
+static uint16_t motor1_encoder_previous;
+static uint16_t motor2_encoder_previous;
+static int32_t speed_last_count[2];//速度采样计数
+extern int target_speed_1, target_speed_2;
+static PID distance_pid;         // 距离环
+static PID angle_pid;            // 角度环
+static float base_speed = 0.0f;  // 距离环算出的基础速度
+static float auto_ramped_speed;//距离环算出的加减速后的速度
+static float turn_adjust = 0.0f; // 角度环算出的转向修正
+static uint8_t auto_heading_aligned;//自动对齐标志
+static uint8_t auto_align_stable_count;//自动对齐稳定计数
+static int64_t auto_distance_origin;//自动对齐时的编码器平均值
+static float auto_yaw_previous_deg;
+static float auto_yaw_travel_deg;
+static uint8_t auto_yaw_initialized;
+static uint8_t remote_heading_active;//远程对齐标志
+static uint8_t remote_heading_command_active;
+static float remote_target_yaw;//远程对齐目标角度
+#define ARRIVE_DISTANCE_TOLERANCE_PULSES 3000//脉冲允许误差
+#define ARRIVE_SPEED_TOLERANCE_RPM 10.0f//电机速度运行误差
+#define ARRIVE_ANGLE_TOLERANCE_DEG 3.0f//转向允许角度误差
+#define DISTANCE_SLOWDOWN_RANGE_PULSES 200000//距离减速范围
+#define DISTANCE_MIN_COMMAND_RPM 1.0f//距离最小命令速度
+#define AUTO_SPEED_RAMP_RPM_PER_CYCLE 15.0f//自动加减速每周期变化量
+#define AUTO_ALIGN_ANGLE_TOLERANCE_DEG 1.5f//自动对齐角度误差
+#define AUTO_ALIGN_YAW_RATE_TOLERANCE_DPS 5.0f//自动对齐角速度误差
+#define AUTO_ALIGN_STABLE_CYCLES 5U//自动对齐稳定周期数
+#define ANGLE_TURN_SPEED_LIMIT 80.0f//角度环转向速度限制
+#define ANGLE_DRIVE_CORRECTION_LIMIT 25.0f//角度环转向修正限制
+#define ANGLE_GYRO_DAMPING 1.1f//角速度阻尼
+#define REMOTE_STRAIGHT_MIN_RPM 10.0f//远程直行最小速度
+#define REMOTE_STRAIGHT_DIFF_RPM 5.0f//远程直行最大速度差
+/* Initial friction feedforward values from the user's open-loop test. */
+#define MOTOR1_FRICTION_FF 2500//电机1摩擦补偿
+#define MOTOR2_FRICTION_FF 2500//电机2摩擦补偿
+/* Provisional moving-friction and speed-transition values; tune on the loaded car. */
+#define MOTOR_MOVING_FRICTION_FF 500//电机运动摩擦补偿
+#define MOTOR_FRICTION_VELOCITY_MOVING_RPM 20.0f//电机摩擦补偿速度
+//static int target_distance = 0;  // 目标脉冲数（步数）
+//static float current_angle = 0;  // 陀螺仪当前角度
+volatile int32_t debug_encoder1_count;
+volatile int32_t debug_encoder2_count;
+int debug_pwm1, debug_pwm2;
+
+/* ---- wheel-blocked / encoder-lost detection -------------------------- */
+#define MOTOR_STALL_PWM_MIN      5000
+#define MOTOR_STALL_SPEED_RPM      5.0f
+#define MOTOR_STALL_CYCLES        200U   /* 2 s at 100 Hz; raise to 60000U to disable */
+
+static uint16_t motor_stall_cycles[2];
+static uint8_t  motor_fault_mask;
+
+uint8_t Motor_HasFault(void) { return motor_fault_mask; }
+
+void Motor_ClearFault(void)
+{
+    motor_fault_mask = 0U;
+    motor_stall_cycles[0] = 0U;
+    motor_stall_cycles[1] = 0U;
+}
+
+static void motor_check_stall(void)
+{
+    int pwm[2];
+    int i;
+
+    pwm[0] = debug_pwm1;
+    pwm[1] = debug_pwm2;
+
+    for (i = 0; i < 2; ++i) {
+        if ((pwm[i] >= MOTOR_STALL_PWM_MIN || pwm[i] <= -MOTOR_STALL_PWM_MIN) &&
+            fabsf(motor_speed_rpm[i]) < MOTOR_STALL_SPEED_RPM) {
+            if (motor_stall_cycles[i] < MOTOR_STALL_CYCLES) motor_stall_cycles[i]++;
+            if (motor_stall_cycles[i] >= MOTOR_STALL_CYCLES) {
+                motor_fault_mask |= (uint8_t)(1U << i);
+            }
+        } else {
+            motor_stall_cycles[i] = 0U;
+        }
+    }
+}
+int a,b,c;
+//static uint8_t motor2_encoder_state;//软件解码
+
+void Motor_Init(void) {//初始化
+    motor_initialized = 1U;
+    __HAL_TIM_SET_PRESCALER(&MOTOR_TIM, 16 - 1);
+    __HAL_TIM_SET_AUTORELOAD(&MOTOR_TIM, MOTOR_PWM_PERIOD);
+    HAL_TIM_PWM_Start(&MOTOR_TIM, MOTOR1_CHANNEL);
+    HAL_TIM_PWM_Start(&MOTOR_TIM, MOTOR2_CHANNEL);
+    HAL_TIM_Encoder_Start(&MOTOR1_ENCODER_TIM, TIM_CHANNEL_ALL);
+		HAL_TIM_Encoder_Start(&MOTOR2_ENCODER_TIM, TIM_CHANNEL_ALL);
+    Set_Motor1_PWM(0);
+    Set_Motor2_PWM(0);
+    Motor_ResetEncoders();
+    speed_pid_init();
+}
+
+void Motor_EmergencyStop(void) {//上电先置零
+    if (motor_initialized == 0U) return;
+
+    Set_Motor1_PWM(0);
+    Set_Motor2_PWM(0);
+    remote_heading_active = 0U;
+    remote_heading_command_active = 0U;
+    pid_reset(&speed_pid1);
+    pid_reset(&speed_pid2);
+    pid_reset(&angle_pid);
+}
+
+static int clamp_pwm(int pwm) {//限幅
+    if (pwm > MOTOR_PWM_MAX) return MOTOR_PWM_MAX;
+    if (pwm < -MOTOR_PWM_MAX) return -MOTOR_PWM_MAX;
+    return pwm;
+}
+
+static float wrap_angle_delta(float angle)
+{
+    while (angle > 180.0f) angle -= 360.0f;
+    while (angle < -180.0f) angle += 360.0f;
+    return angle;
+}
+
+void Set_Motor1_PWM(int pwm) {//控制电机1（方向和占空比）
+    pwm = clamp_pwm(pwm);
+    if (pwm > 0) {
+        HAL_GPIO_WritePin(MOTOR_L_IN1_GPIO_Port, MOTOR_L_IN1_Pin, GPIO_PIN_SET);
+        HAL_GPIO_WritePin(MOTOR_L_IN2_GPIO_Port, MOTOR_L_IN2_Pin, GPIO_PIN_RESET);//in控制方向正转
+    } else if (pwm < 0) {
+        HAL_GPIO_WritePin(MOTOR_L_IN1_GPIO_Port, MOTOR_L_IN1_Pin, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(MOTOR_L_IN2_GPIO_Port, MOTOR_L_IN2_Pin, GPIO_PIN_SET);//in控制方向反转转
+    } else {
+        HAL_GPIO_WritePin(MOTOR_L_IN1_GPIO_Port, MOTOR_L_IN1_Pin, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(MOTOR_L_IN2_GPIO_Port, MOTOR_L_IN2_Pin, GPIO_PIN_RESET);//in控制方向停止
+    }
+    __HAL_TIM_SET_COMPARE(&MOTOR_TIM, MOTOR1_CHANNEL, pwm < 0 ? -pwm : pwm);
+    debug_pwm1 = pwm;//设置占空比让pwm变成正数
+}
+
+void Set_Motor2_PWM(int pwm) {//控制电机1（方向和占空比）
+    pwm = clamp_pwm(pwm);
+    if (pwm > 0) {
+        HAL_GPIO_WritePin(MOTOR_R_IN1_GPIO_Port, MOTOR_R_IN1_Pin, GPIO_PIN_SET);
+        HAL_GPIO_WritePin(MOTOR_R_IN2_GPIO_Port, MOTOR_R_IN2_Pin, GPIO_PIN_RESET);//in控制方向正转
+    } else if (pwm < 0) {
+        HAL_GPIO_WritePin(MOTOR_R_IN1_GPIO_Port, MOTOR_R_IN1_Pin, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(MOTOR_R_IN2_GPIO_Port, MOTOR_R_IN2_Pin, GPIO_PIN_SET);//in控制方向反转转
+    } else {
+        HAL_GPIO_WritePin(MOTOR_R_IN1_GPIO_Port, MOTOR_R_IN1_Pin, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(MOTOR_R_IN2_GPIO_Port, MOTOR_R_IN2_Pin, GPIO_PIN_RESET);//in控制方向停止
+    }
+    __HAL_TIM_SET_COMPARE(&MOTOR_TIM, MOTOR2_CHANNEL, pwm < 0 ? -pwm : pwm);
+    debug_pwm2 = pwm;//设置占空比让pwm变成正数
+}
+
+float Motor_GetSpeedRPM(MotorId motor_id) {//获得电机转速
+    if (motor_id != MOTOR_ID_1 && motor_id != MOTOR_ID_2) return 0.0f;
+		return motor_speed_rpm[motor_id];//返回电机的转速
+}
+
+static void Motor1_UpdateEncoderCount(void) {//编码器更新值
+    uint16_t current = (uint16_t)__HAL_TIM_GET_COUNTER(&MOTOR1_ENCODER_TIM);//获得定时器3的脉冲值
+	//这属于硬件读值直接读取tim3寄存器的值
+    int32_t delta = (int32_t)current - (int32_t)motor1_encoder_previous;//本次-上次=这个周期内转了多少脉冲
+    if (delta > INT16_MAX) delta -= 65536;//处理正向溢出
+    else if (delta < INT16_MIN) delta += 65536;//处理反向溢出
+		motor1_encoder_count -= delta;//累加也就是编码器开机到现在的所有值
+    debug_encoder1_count = motor1_encoder_count;
+		motor1_encoder_previous = current;//电机现在的值传递给上一次
+}
+
+static void Motor2_UpdateEncoderCount(void) {//编码器更新值
+    uint16_t current = (uint16_t)__HAL_TIM_GET_COUNTER(&MOTOR2_ENCODER_TIM);//获得定时器5的值
+    int32_t delta = (int32_t)current - (int32_t)motor2_encoder_previous;
+    if (delta > INT16_MAX) delta -= 65536;
+    else if (delta < INT16_MIN) delta += 65536;
+    motor2_encoder_count += delta;
+    debug_encoder2_count = motor2_encoder_count;
+    motor2_encoder_previous = current;
+}
+
+
+static void reset_encoder_state(MotorId motor_id) {//编码器初始化
+    if (motor_id == MOTOR_ID_1) {
+        __HAL_TIM_SET_COUNTER(&MOTOR1_ENCODER_TIM, 0U);
+        motor1_encoder_count = 0;
+        motor1_encoder_previous = 0U;
+        speed_last_count[MOTOR_ID_1] = 0;
+        motor_speed_rpm[MOTOR_ID_1] = 0.0f;
+        debug_encoder1_count = 0;
+    } else {
+        __HAL_TIM_SET_COUNTER(&MOTOR2_ENCODER_TIM, 0U);
+        motor2_encoder_count = 0;
+        motor2_encoder_previous = 0U;
+        speed_last_count[MOTOR_ID_2] = 0;
+        motor_speed_rpm[MOTOR_ID_2] = 0.0f;
+        debug_encoder2_count = 0;
+    }
+}
+
+void Motor_ResetEncoders(void) {//编码器初始化调用
+    uint32_t primask = __get_PRIMASK();//看到现在启动多长时间
+    __disable_irq();//关中断
+    reset_encoder_state(MOTOR_ID_1);
+    reset_encoder_state(MOTOR_ID_2);
+    if (primask == 0U) __enable_irq();//开中断
+}
+
+void Reset_Motor1_Encoder(void) {//编码器1初始化调用
+    uint32_t primask = __get_PRIMASK();//看到现在启动多长时间
+    __disable_irq();//关中断
+    reset_encoder_state(MOTOR_ID_1);
+    if (primask == 0U) __enable_irq();
+}
+
+void Reset_Motor2_Encoder(void) {//编码器2初始化调用
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    reset_encoder_state(MOTOR_ID_2);
+    if (primask == 0U) __enable_irq();
+}
+
+void Motor_UpdateFeedback(void) {//更新电机一个周期平均速度
+    Motor1_UpdateEncoderCount();
+    Motor2_UpdateEncoderCount();
+
+    motor_check_stall();
+
+    int32_t count1 = motor1_encoder_count;
+    int32_t count2 = motor2_encoder_count;
+    int32_t delta1 = count1 - speed_last_count[MOTOR_ID_1];//一个周期期间的速度数
+    int32_t delta2 = count2 - speed_last_count[MOTOR_ID_2];
+		speed_last_count[MOTOR_ID_1] = count1;//保留上一个速度
+    speed_last_count[MOTOR_ID_2] = count2;
+    motor_speed_rpm[MOTOR_ID_1] = (float)delta1 * 60.0f /
+																	(MOTOR_ENCODER_COUNTS_PER_REV * MOTOR_CONTROL_PERIOD_SECONDS);//计算电机速度
+    motor_speed_rpm[MOTOR_ID_2] = (float)delta2 * 60.0f /
+                                  (MOTOR_ENCODER_COUNTS_PER_REV * MOTOR_CONTROL_PERIOD_SECONDS);
+}
+
+int32_t Motor_GetEncoderCount(MotorId motor_id) {//获得编码器的数
+    if (motor_id == MOTOR_ID_1) return motor1_encoder_count;
+    if (motor_id == MOTOR_ID_2) return motor2_encoder_count;
+    return 0;
+}
+
+
+
+void pid_init(PID *pid, float p, float i, float d, float maxI, float maxOut, int target) {
+    pid->kp = p; pid->ki = i; pid->kd = d;
+    pid->max_change_i = maxI; pid->max_output = maxOut; pid->target = target;
+    pid_reset(pid);
+}
+
+void pid_reset(PID *pid) {//pid清零
+    pid->change_i = 0.0f;
+    pid->error = 0.0f;
+    pid->last_error = 0.0f;
+		pid->last_last_error= 0.0f;
+    pid->output = 0.0f;
+	
+}
+
+void Motor_ResetAutoControl(void) {//初始化自动控制的所有东西
+    pid_reset(&distance_pid);//初始化
+    pid_reset(&angle_pid);
+    pid_reset(&speed_pid1);
+    pid_reset(&speed_pid2);
+    auto_heading_aligned = 0U;
+    auto_align_stable_count = 0U;
+    auto_distance_origin = 0;
+    auto_yaw_previous_deg = 0.0f;
+    auto_yaw_travel_deg = 0.0f;
+    auto_yaw_initialized = 0U;
+    remote_heading_active = 0U;
+    remote_heading_command_active = 0U;
+    base_speed = 0.0f;
+    auto_ramped_speed = 0.0f;
+    turn_adjust = 0.0f;
+}
+
+float pid_position(PID *pid, float target, float current) {//位置式pid
+    pid->last_error = pid->error;
+    pid->error = target - current;
+    pid->change_i += pid->error;//历史总误差i的值
+    if (pid->change_i > pid->max_change_i) pid->change_i = pid->max_change_i;
+    if (pid->change_i < -pid->max_change_i) pid->change_i = -pid->max_change_i;//限幅
+    pid->output = pid->kp * pid->error + pid->ki * pid->change_i +
+                  pid->kd * (pid->error - pid->last_error);//公式输出pulse值
+    if (pid->output > pid->max_output) pid->output = pid->max_output;
+    if (pid->output < -pid->max_output) pid->output = -pid->max_output;//限幅
+		a=target;
+		b=current;
+    return pid->output;
+}
+
+static float pid_incremental(PID *pid, float target, float current,
+                             float feedforward) {//增量式pid
+    const float DELTA_MAX = 500.0f;
+    float error = target - current;//误差
+    float delta_output = pid->kp * (error - pid->error) + pid->ki * error +
+                         pid->kd * (error - 2.0f * pid->error + pid->last_error);//本次增量
+
+    if (delta_output > DELTA_MAX) delta_output = DELTA_MAX;//本次增量限幅
+    if (delta_output < -DELTA_MAX) delta_output = -DELTA_MAX;
+
+    pid->last_last_error = pid->last_error;//值的传递
+    pid->last_error = pid->error;
+    pid->error = error;
+
+    if (pid->output > pid->max_output) pid->output = pid->max_output;
+    if (pid->output < -pid->max_output) pid->output = -pid->max_output;//限幅上次输出pwm值
+
+    float new_output = pid->output + delta_output;//增量式=上次输出+本次增量
+    if (!((new_output > pid->max_output && delta_output > 0.0f) ||
+          (new_output < -pid->max_output && delta_output < 0.0f) ||
+          (new_output + feedforward > MOTOR_PWM_MAX && delta_output > 0.0f) ||
+          (new_output + feedforward < -MOTOR_PWM_MAX && delta_output < 0.0f))) {//积分抗饱和
+        pid->output = new_output;//如果数据对就传递
+    }
+    if (pid->output > pid->max_output) pid->output = pid->max_output;
+    if (pid->output < -pid->max_output) pid->output = -pid->max_output;//pwm限幅
+    return pid->output;
+}
+
+void speed_pid_init(void) {//给个初始值
+    // 距离环：位置式 PD (Ki = 0)
+    pid_init(&distance_pid, 2.0f, 0.0f, 0.0f, 0,MOTOR_AUTO_MAX_SPEED_RPM, 0);//老板根据误差指挥（速度）
+    // 角度环：位置式 PD
+    pid_init(&angle_pid, 3.5f, 0.0f, 0.0f, 0, 1000, 0);
+    pid_init(&speed_pid1, 2.5f, 0.5f, 0.0f, 0, MOTOR_PWM_MAX, 0);//根据指挥来更改控制（pwm）
+    pid_init(&speed_pid2, 2.5f, 0.5f, 0.0f, 0, MOTOR_PWM_MAX, 0);
+}
+
+PID *get_speed_pid1(void) { return &speed_pid1; }
+PID *get_speed_pid2(void) { return &speed_pid2; }
+
+bool Motor_SetPIDGains(MotorPidLoop loop, float kp, float ki, float kd) {
+    if (!isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
+        kp < 0.0f || kp > 20.0f ||
+        ki < 0.0f || ki > 20.0f ||
+        kd < 0.0f || kd > 20.0f) {
+        return false;
+    }
+
+    PID *pid;
+    switch (loop) {
+        case MOTOR_PID_SPEED:
+						speed_pid1.kp = kp;//设置速度pid
+            speed_pid1.ki = ki;
+            speed_pid1.kd = kd;
+            pid_reset(&speed_pid1);
+            speed_pid2.kp = kp;
+            speed_pid2.ki = ki;
+            speed_pid2.kd = kd;
+            pid_reset(&speed_pid2);
+            return true;
+        case MOTOR_PID_DISTANCE:
+            pid = &distance_pid;//设置距离pid
+            break;
+        case MOTOR_PID_ANGLE:
+            pid = &angle_pid;//角度pid
+            break;
+        default:
+            return false;
+    }
+
+    pid->kp = kp;
+    pid->ki = ki;
+    pid->kd = kd;
+    pid_reset(pid);
+    return true;
+}
+
+static int motor_speed_pid_output(PID *pid, int target_speed, float current_speed,
+                                  int static_friction_ff) {//计算pwm值
+    pid->target = target_speed;
+
+    float feedforward = 0.0f;//摩擦补偿前馈
+    if (target_speed != 0) {
+        float speed_in_command_direction =
+            (target_speed > 0) ? current_speed : -current_speed;//现在速度绝对值
+        if (speed_in_command_direction >= 0.0f) {
+            if (speed_in_command_direction <= MOTOR_FRICTION_VELOCITY_START_RPM) {//现在速度小于摩擦补偿前馈速度
+                feedforward = (float)static_friction_ff;//给个摩擦补偿前馈
+						} else if (speed_in_command_direction >= MOTOR_FRICTION_VELOCITY_MOVING_RPM) {//电机克服摩擦力
+                feedforward = (float)MOTOR_MOVING_FRICTION_FF;//给500
+            } else {
+                float ratio = (speed_in_command_direction -
+                               MOTOR_FRICTION_VELOCITY_START_RPM) /
+                              (MOTOR_FRICTION_VELOCITY_MOVING_RPM -
+															MOTOR_FRICTION_VELOCITY_START_RPM);//克服摩檫力的进度条
+                feedforward = (float)static_friction_ff +
+                    ratio * ((float)MOTOR_MOVING_FRICTION_FF -
+                             (float)static_friction_ff);//让2100到500丝滑变化
+            }
+            if (target_speed < 0) feedforward = -feedforward;
+        }
+    }
+
+    float pid_output = pid_incremental(pid, target_speed, current_speed, feedforward);
+    return clamp_pwm((int)(pid_output + feedforward));
+}
+
+PID motor_speed_control1(int target_speed, float current_speed) {//给pwm
+    int pwm = motor_speed_pid_output(&speed_pid1, target_speed, current_speed,
+                                     MOTOR1_FRICTION_FF);
+    debug_pwm1 = pwm;
+    Set_Motor1_PWM(pwm);
+    return speed_pid1;
+}
+
+
+PID motor_speed_control2(int target_speed, float current_speed) {
+    int pwm = motor_speed_pid_output(&speed_pid2, target_speed, current_speed,
+                                     MOTOR2_FRICTION_FF);
+    debug_pwm2 = pwm;
+    Set_Motor2_PWM(pwm);
+    return speed_pid2;
+}
+
+void Motor_RemoteDrive(int target_left, int target_right,
+                       float current_left, float current_right,
+                       float yaw_deg, float yaw_rate_dps, bool yaw_valid) {
+    float left = (float)target_left;
+    float right = (float)target_right;
+    float speed_difference = fabsf(left - right);
+    bool same_direction = (left > 0.0f && right > 0.0f) ||
+													(left < 0.0f && right < 0.0f);//判断两轮是不是同向
+    bool straight_command = same_direction &&
+                            fabsf(left) >= REMOTE_STRAIGHT_MIN_RPM &&
+                            fabsf(right) >= REMOTE_STRAIGHT_MIN_RPM &&
+														speed_difference <= REMOTE_STRAIGHT_DIFF_RPM;//判断是不是直行（同向 速度不能太小 速度差小）
+
+    if (remote_heading_command_active != 0U) {
+        remote_heading_command_active = 0U;
+        remote_heading_active = 0U;
+        pid_reset(&angle_pid);
+    }
+
+    if (straight_command && yaw_valid) {
+        if (remote_heading_active == 0U) {
+            remote_target_yaw = yaw_deg;// 锁存目标航向
+            remote_heading_active = 1U;// 开启航向锁定标志
+            pid_reset(&angle_pid);
+        }
+
+        float error = remote_target_yaw - yaw_deg;//设置角度误差
+        while (error > 180.0f) error -= 360.0f;
+        while (error < -180.0f) error += 360.0f;
+
+        turn_adjust = pid_position(&angle_pid, yaw_deg + error, yaw_deg) -
+                      ANGLE_GYRO_DAMPING * yaw_rate_dps;//位置pid设置改变角度pwm-陀螺仪阻尼
+        if (turn_adjust > ANGLE_TURN_SPEED_LIMIT) {
+            turn_adjust = ANGLE_TURN_SPEED_LIMIT;
+        } else if (turn_adjust < -ANGLE_TURN_SPEED_LIMIT) {
+            turn_adjust = -ANGLE_TURN_SPEED_LIMIT;//限幅
+        }
+
+        left -= turn_adjust;//两边角度相反
+        right += turn_adjust;
+    } else if (remote_heading_active != 0U) {
+        remote_heading_active = 0U;
+        pid_reset(&angle_pid);
+    }
+
+    if (left > 300.0f) left = 300.0f;
+    else if (left < -300.0f) left = -300.0f;//限幅
+    if (right > 300.0f) right = 300.0f;
+    else if (right < -300.0f) right = -300.0f;
+
+    if ((int)left == 0) {
+        pid_reset(&speed_pid1);
+        Set_Motor1_PWM(0);
+    } else {
+        motor_speed_control1((int)left, current_left);
+    }
+
+    if ((int)right == 0) {
+        pid_reset(&speed_pid2);
+        Set_Motor2_PWM(0);
+    } else {
+        motor_speed_control2((int)right, current_right);
+    }
+}
+
+void Motor_RemoteHeadingDrive(int target_speed, float target_yaw_deg,
+                              float current_left, float current_right,
+                              float yaw_deg, float yaw_rate_dps,
+                              bool yaw_valid) {
+    float turn_adjust = 0.0f;
+    float left;
+    float right;
+
+    if (remote_heading_command_active == 0U) {
+        remote_heading_command_active = 1U;
+        remote_heading_active = 0U;
+        pid_reset(&angle_pid);
+    }
+
+    if (yaw_valid) {
+        float error = wrap_angle_delta(target_yaw_deg - yaw_deg);
+        turn_adjust = pid_position(&angle_pid, yaw_deg + error, yaw_deg) -
+                      ANGLE_GYRO_DAMPING * yaw_rate_dps;
+        if (turn_adjust > ANGLE_TURN_SPEED_LIMIT) {
+            turn_adjust = ANGLE_TURN_SPEED_LIMIT;
+        } else if (turn_adjust < -ANGLE_TURN_SPEED_LIMIT) {
+            turn_adjust = -ANGLE_TURN_SPEED_LIMIT;
+        }
+    } else {
+        pid_reset(&angle_pid);
+    }
+
+    left = (float)target_speed + turn_adjust;
+    right = (float)target_speed - turn_adjust;
+
+    if (left > 300.0f) left = 300.0f;
+    else if (left < -300.0f) left = -300.0f;
+    if (right > 300.0f) right = 300.0f;
+    else if (right < -300.0f) right = -300.0f;
+
+    if ((int)left == 0) {
+        pid_reset(&speed_pid1);
+        Set_Motor1_PWM(0);
+    } else {
+        motor_speed_control1((int)left, current_left);
+    }
+
+    if ((int)right == 0) {
+        pid_reset(&speed_pid2);
+        Set_Motor2_PWM(0);
+    } else {
+        motor_speed_control2((int)right, current_right);
+    }
+}
+
+int Auto_Drive_Task(int target_dist, float target_angle,
+                    float max_speed_rpm)//自动跑时先转弯在直行
+{
+	/*编码器*/
+	int32_t Encoder1;
+	int32_t Encoder2;
+	int64_t encoder_average_raw;
+	Encoder1=Motor_GetEncoderCount(MOTOR_ID_1);
+	Encoder2=Motor_GetEncoderCount(MOTOR_ID_2);
+	encoder_average_raw=((int64_t)Encoder1-start_Encoder_L+
+	                     (int64_t)Encoder2-start_Encoder_R)/2;
+	/*陀螺仪*/
+	HWT101_Data imu_data;
+	float current_angle=get_hwt101data();
+	float yaw_rate=0.0f;
+	if (HWT101_GetData(&imu_data))//获取陀螺仪的值
+	{
+		current_angle=imu_data.yaw_deg;
+		yaw_rate=imu_data.gyro_dps[2];
+	}
+
+    if (auto_yaw_initialized == 0U) {
+        auto_yaw_previous_deg = current_angle;
+        auto_yaw_travel_deg = 0.0f;
+        auto_yaw_initialized = 1U;
+    } else {
+        auto_yaw_travel_deg +=
+            wrap_angle_delta(current_angle - auto_yaw_previous_deg);
+        auto_yaw_previous_deg = current_angle;
+    }
+
+	/* target_angle is the signed relative turn for this segment. */
+	float error=target_angle-auto_yaw_travel_deg;
+	turn_adjust=pid_position(&angle_pid,target_angle,auto_yaw_travel_deg)-
+	            ANGLE_GYRO_DAMPING*yaw_rate;
+	if (fabsf(error) < 0.5f) turn_adjust=0.0f;
+
+	if (auto_heading_aligned == 0U)
+	{
+		if (fabsf(error) <= AUTO_ALIGN_ANGLE_TOLERANCE_DEG &&
+		    fabsf(yaw_rate) <= AUTO_ALIGN_YAW_RATE_TOLERANCE_DPS)//角度和角速度是否在规定数值里
+		{
+			if (auto_align_stable_count < AUTO_ALIGN_STABLE_CYCLES)
+			{
+				auto_align_stable_count++;//当车稳定50ms后才算到达
+			}
+		}
+		else
+		{
+			auto_align_stable_count=0U;//否则重新计数
+		}
+
+		if (auto_align_stable_count >= AUTO_ALIGN_STABLE_CYCLES)//角度稳定后
+		{
+			auto_heading_aligned=1U;//对齐标志
+			auto_distance_origin=encoder_average_raw;//把现在的编码器当起始点
+			auto_align_stable_count=0U;//计数置零
+			pid_reset(&distance_pid);//重置pid
+			pid_reset(&angle_pid);
+			pid_reset(&speed_pid1);
+			pid_reset(&speed_pid2);
+			auto_ramped_speed=0.0f;//斜坡起步速度归零
+			target_speed_1=0;//目标速度设置为零
+			target_speed_2=0;
+			return 0;//直接跳出去不会执行下面的
+		}
+
+		if (turn_adjust > ANGLE_TURN_SPEED_LIMIT) turn_adjust=ANGLE_TURN_SPEED_LIMIT;
+		if (turn_adjust < -ANGLE_TURN_SPEED_LIMIT) turn_adjust=-ANGLE_TURN_SPEED_LIMIT;//限幅
+		target_speed_1=(int)(turn_adjust);
+		target_speed_2=(int)(-turn_adjust);
+		return 0;
+	}
+/*直行*/
+	int64_t Encoder_average=encoder_average_raw-auto_distance_origin;//从起点开始计
+  int64_t distance_error=(int64_t)target_dist-(int64_t)Encoder_average;//距离的错误
+  if (distance_error < 0) distance_error=-distance_error;
+  float speed1=Motor_GetSpeedRPM(MOTOR_ID_1);
+  float speed2=Motor_GetSpeedRPM(MOTOR_ID_2);
+  if(distance_error<ARRIVE_DISTANCE_TOLERANCE_PULSES &&
+     fabsf(error)<ARRIVE_ANGLE_TOLERANCE_DEG &&
+     fabsf(speed1)<ARRIVE_SPEED_TOLERANCE_RPM &&
+     fabsf(speed2)<ARRIVE_SPEED_TOLERANCE_RPM)//位置、角度和速度均稳定后才算到达
+  {
+  	pid_reset(&distance_pid);//pid重置
+    pid_reset(&angle_pid);
+    pid_reset(&speed_pid1);
+    pid_reset(&speed_pid2);
+    auto_heading_aligned=0U;
+    auto_align_stable_count=0U;
+    auto_distance_origin=0;
+    auto_ramped_speed=0.0f;
+    return 1; // 到达
+  }
+	c=turn_adjust;
+  if (turn_adjust > ANGLE_DRIVE_CORRECTION_LIMIT)//边走边微调的限幅
+	  turn_adjust=ANGLE_DRIVE_CORRECTION_LIMIT;
+  if (turn_adjust < -ANGLE_DRIVE_CORRECTION_LIMIT)
+	  turn_adjust=-ANGLE_DRIVE_CORRECTION_LIMIT;
+
+	base_speed=pid_position(&distance_pid,target_dist,(float)Encoder_average);//基础速度
+	if (base_speed > max_speed_rpm) base_speed=max_speed_rpm;
+	else if (base_speed < -max_speed_rpm) base_speed=-max_speed_rpm;
+	if (distance_error <= ARRIVE_DISTANCE_TOLERANCE_PULSES)//距离到达
+	{
+		base_speed=0.0f;
+	}
+	else if (distance_error < DISTANCE_SLOWDOWN_RANGE_PULSES)//到达减速区
+	{
+		float slowdown_ratio=(float)(distance_error-ARRIVE_DISTANCE_TOLERANCE_PULSES)/
+		                     (float)(DISTANCE_SLOWDOWN_RANGE_PULSES-ARRIVE_DISTANCE_TOLERANCE_PULSES);//到达距离和减速距离的进度条
+		float speed_limit=max_speed_rpm*slowdown_ratio;//平滑的减速
+		if (speed_limit < DISTANCE_MIN_COMMAND_RPM)
+		{
+			speed_limit=DISTANCE_MIN_COMMAND_RPM;//限幅减速速度最小为1
+		}
+		if (speed_limit > max_speed_rpm) speed_limit=max_speed_rpm;
+		if (base_speed > speed_limit) base_speed=speed_limit;
+		else if (base_speed < -speed_limit) base_speed=-speed_limit;
+	}
+	float speed_delta=base_speed-auto_ramped_speed;//下一次速度增加到量
+	if (speed_delta > AUTO_SPEED_RAMP_RPM_PER_CYCLE)
+	{
+		speed_delta=AUTO_SPEED_RAMP_RPM_PER_CYCLE;//强制速度只增加一点
+	}
+	else if (speed_delta < -AUTO_SPEED_RAMP_RPM_PER_CYCLE)
+	{
+		speed_delta=-AUTO_SPEED_RAMP_RPM_PER_CYCLE;
+	}
+	auto_ramped_speed+=speed_delta;//加上速度增加量
+	float left_speed=auto_ramped_speed+turn_adjust;
+	float right_speed=auto_ramped_speed-turn_adjust;
+	if (left_speed > max_speed_rpm) left_speed=max_speed_rpm;
+	else if (left_speed < -max_speed_rpm) left_speed=-max_speed_rpm;
+	if (right_speed > max_speed_rpm) right_speed=max_speed_rpm;
+	else if (right_speed < -max_speed_rpm) right_speed=-max_speed_rpm;
+	target_speed_1=(int)left_speed;
+	target_speed_2=(int)right_speed;
+	return 0;
+
+}
+
+void motor_stop(void)//电机停止
+{
+	Set_Motor1_PWM(0);
+  Set_Motor2_PWM(0);
+	remote_heading_active = 0U;
+	remote_heading_command_active = 0U;
+	pid_reset(get_speed_pid1());
+  pid_reset(get_speed_pid2());
+}
+
+void Motor_Brake(void)//电机短路停车
+{
+    debug_pwm1 = 0;
+    debug_pwm2 = 0;
+    HAL_GPIO_WritePin(MOTOR_L_IN1_GPIO_Port, MOTOR_L_IN1_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(MOTOR_L_IN2_GPIO_Port, MOTOR_L_IN2_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(MOTOR_R_IN1_GPIO_Port, MOTOR_R_IN1_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(MOTOR_R_IN2_GPIO_Port, MOTOR_R_IN2_Pin, GPIO_PIN_SET);
+
+    /* Keep L298N ENA/ENB enabled so equal inputs select short braking. */
+    __HAL_TIM_SET_COMPARE(&MOTOR_TIM, MOTOR1_CHANNEL, MOTOR_PWM_PERIOD + 1U);
+    __HAL_TIM_SET_COMPARE(&MOTOR_TIM, MOTOR2_CHANNEL, MOTOR_PWM_PERIOD + 1U);
+
+    remote_heading_active = 0U;
+    remote_heading_command_active = 0U;
+    pid_reset(get_speed_pid1());
+    pid_reset(get_speed_pid2());
+}
