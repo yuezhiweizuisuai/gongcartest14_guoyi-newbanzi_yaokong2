@@ -64,7 +64,7 @@ int32_t start_Encoder_R = 0;
 
 volatile int my_target_dist;
 volatile float my_target_angle;
-volatile uint8_t auto_sequence_active;//自动跑开始标�?
+volatile uint8_t auto_sequence_active;//自动跑开始标�?
 
 /* ???????? */
 int direction = direction_left;
@@ -167,7 +167,6 @@ int main(void)
     static uint32_t last_telem_tick = 0U;
     uint32_t now;
 
-    // ??????λ??????????????
     Control_Task();
     UART_HealthCheck();
     IWDG->KR = 0xAAAAU;    /* feed the watchdog */
