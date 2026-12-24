@@ -159,7 +159,9 @@ int main(void)
   System_IwdgStart();    /* 200 ms watchdog, armed only after the boot sequence */
 
   /* USER CODE END 2 */
-
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0U;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)

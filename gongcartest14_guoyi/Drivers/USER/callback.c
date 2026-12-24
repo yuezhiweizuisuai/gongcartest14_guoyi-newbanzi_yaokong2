@@ -47,6 +47,8 @@
 #define MISSION_VISION_STUB   0
 #define MISSION_STUB_GRAB_MS  3000U
 
+volatile uint32_t debug_isr_cycles_last;
+volatile uint32_t debug_isr_cycles_max;
 /*
  * 遥测要求“右转为正”。
  * 若实际测得右转时HWT101的yaw减小，将这里改为 -1.0f。
@@ -714,7 +716,7 @@ void Control_Task(void)//主循环任务
     }
 }
 
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)//中断每个周期只执行一个任务执行完就return
+static void Control_ISR_Body(TIM_HandleTypeDef *htim)//中断每个周期只执行一个任务执行完就return
 {
     HWT101_Data imu;
     uint32_t now;
@@ -896,6 +898,24 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)//中断每个周期�
                       yaw_valid);
 }
 
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    uint32_t t0;
+    uint32_t dt;
+
+    if (htim != &htim9) {
+        return;
+    }
+
+    t0 = DWT->CYCCNT;
+    Control_ISR_Body(htim);
+    dt = DWT->CYCCNT - t0;
+
+    debug_isr_cycles_last = dt;
+    if (dt > debug_isr_cycles_max) {
+        debug_isr_cycles_max = dt;
+    }
+}
 /* 只能从主循环调用，避免串口发送阻塞控制中断。 */
 void Control_SendTelemetry(void)//遥测数据发送
 {
